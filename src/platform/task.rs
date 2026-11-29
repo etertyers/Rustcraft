@@ -119,3 +119,15 @@ pub fn gen_pool() -> Option<Box<dyn crate::world::offload::GenPool>> {
 pub fn gen_pool() -> Option<Box<dyn crate::world::offload::GenPool>> {
     crate::web::workers::generators()
 }
+
+/// The browser's mesher workers for a `ChunkManager` that draws and has no
+/// threads of its own; `None` natively and in single thread mode.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn mesh_pool() -> Option<Box<dyn crate::world::offload::MeshPool>> {
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn mesh_pool() -> Option<Box<dyn crate::world::offload::MeshPool>> {
+    crate::web::workers::meshers()
+}

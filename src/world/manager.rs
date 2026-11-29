@@ -142,6 +142,13 @@ pub struct ChunkManager {
     /// Where new chunks are generated instead (the browser's generator
     /// workers); saved chunks are still read here.
     pool: Option<Box<dyn super::offload::GenPool>>,
+    /// Single thread mode in the browser: lighting and meshing go to mesher
+    /// workers (M76), and the generation of the models they hold.
+    mesh_pool: Option<Box<dyn super::offload::MeshPool>>,
+    mesh_generation: u32,
+    /// Chunks whose mesher-worker answer was unreadable: not in flight any
+    /// more, so `update` meshes them again.
+    remesh_lost: Vec<ChunkPos>,
     /// Chunks the pool was asked for and hasn't answered.
     pooled: usize,
     generating: FastSet<ChunkPos>,
@@ -357,6 +364,9 @@ impl ChunkManager {
             workers,
             inline,
             pool: None,
+            mesh_pool: None,
+            mesh_generation: 1,
+            remesh_lost: Vec::new(),
             pooled: 0,
             generating: FastSet::default(),
             meshing: FastSet::default(),
@@ -389,6 +399,14 @@ impl ChunkManager {
             && let Some(pool) = crate::platform::task::gen_pool()
         {
             manager.set_gen_pool(pool);
+        }
+        // Lighting and meshing too, where the browser has workers for it: a
+        // manager that draws (a server only lights, in its own worker).
+        if manager.inline.is_some()
+            && manager.draws
+            && let Some(pool) = crate::platform::task::mesh_pool()
+        {
+            manager.set_mesh_pool(pool);
         }
         manager
     }
@@ -452,6 +470,9 @@ impl ChunkManager {
                 .min()
                 .unwrap_or(i32::MAX)
         };
+        for pos in std::mem::take(&mut self.remesh_lost) {
+            self.meshing.remove(&pos);
+        }
         let mut changes = Changes {
             meshes: std::mem::take(&mut self.remeshed),
             unloaded: std::mem::take(&mut self.forgotten),
@@ -596,6 +617,8 @@ impl ChunkManager {
     /// stay up until their replacements arrive.
     pub fn set_models(&mut self, models: Arc<BlockModels>) {
         self.models = models;
+        self.mesh_generation += 1;
+        self.send_models();
         for &pos in &self.meshed {
             *self.revisions.entry(pos).or_default() += 1;
             self.relight.insert(pos);
@@ -944,6 +967,23 @@ impl ChunkManager {
         }
     }
 
+    /// Lights and meshes chunks in `pool` (mesher workers) instead of on
+    /// this thread. Only for a manager with no worker threads of its own.
+    pub fn set_mesh_pool(&mut self, pool: Box<dyn super::offload::MeshPool>) {
+        if self.inline.is_some() {
+            self.max_in_flight = self.max_in_flight.max(pool.capacity() * 2);
+            self.mesh_pool = Some(pool);
+            self.send_models();
+        }
+    }
+
+    /// Gives the mesher workers the current block models.
+    fn send_models(&mut self) {
+        if let Some(pool) = &mut self.mesh_pool {
+            pool.set_models(self.mesh_generation, Arc::new(self.models.to_bytes()));
+        }
+    }
+
     /// Single thread mode: runs queued jobs until the budget is spent (at
     /// least one, so work always advances), and collects what the generator
     /// pool has finished.
@@ -972,6 +1012,22 @@ impl ChunkManager {
                         }
                     }
                 }
+                (_, Job::Mesh(pos, area, revision, _, draws)) if self.mesh_pool.is_some() => {
+                    if let Some(pool) = &mut self.mesh_pool {
+                        pool.submit(super::offload::MeshSubmit {
+                            pos,
+                            revision,
+                            generation: self.mesh_generation,
+                            draws,
+                            area: area.to_bytes(),
+                        });
+                        self.pooled += 1;
+                    }
+                    if started.elapsed() >= INLINE_BUDGET {
+                        break;
+                    }
+                    continue;
+                }
                 (_, job) => run_job(job, &self.source, self.store.as_deref(), &self.stats),
             };
             if inline.done.send(result).is_err() {
@@ -979,6 +1035,29 @@ impl ChunkManager {
             }
             if started.elapsed() >= INLINE_BUDGET {
                 break;
+            }
+        }
+        if let Some(pool) = &mut self.mesh_pool {
+            let mut finished = Vec::new();
+            pool.poll(&mut finished);
+            for done in finished {
+                self.pooled = self.pooled.saturating_sub(1);
+                let (Some(mesh), Some(light)) = (
+                    super::mesh::Mesh::from_bytes(&done.mesh),
+                    super::light::ChunkLight::from_bytes(&done.light),
+                ) else {
+                    error!("a mesher worker's chunk {:?} is unreadable", done.pos);
+                    // Mesh it again later: it is no longer in flight.
+                    self.remesh_lost.push(done.pos);
+                    continue;
+                };
+                if inline
+                    .done
+                    .send(Done::Meshed(done.pos, mesh, light, done.revision))
+                    .is_err()
+                {
+                    break;
+                }
             }
         }
         if let Some(pool) = &mut self.pool {
@@ -1075,6 +1154,76 @@ mod tests {
         run_until(&mut manager, center, |m, _| m.settled(center));
         assert!(manager.world().get(center).is_some());
         assert!(manager.settled(center));
+    }
+
+    /// A mesher pool that runs the worker's code on the spot (what the
+    /// browser's mesher workers do on other threads).
+    #[derive(Default)]
+    struct LocalMeshers {
+        worker: super::super::offload::MeshWorker,
+        finished: Vec<super::super::offload::MeshDone>,
+        models_sent: usize,
+    }
+
+    impl super::super::offload::MeshPool for LocalMeshers {
+        fn set_models(&mut self, generation: u32, models: Arc<Vec<u8>>) {
+            assert!(self.worker.set_models(generation, &models));
+            self.models_sent += 1;
+        }
+
+        fn submit(&mut self, job: super::super::offload::MeshSubmit) {
+            let (mesh, light) = self
+                .worker
+                .handle(job.generation, job.draws, &job.area)
+                .expect("a job");
+            self.finished.push(super::super::offload::MeshDone {
+                pos: job.pos,
+                revision: job.revision,
+                mesh,
+                light,
+            });
+        }
+
+        fn poll(&mut self, out: &mut Vec<super::super::offload::MeshDone>) {
+            out.append(&mut self.finished);
+        }
+
+        fn capacity(&self) -> usize {
+            2
+        }
+    }
+
+    /// Single thread mode with mesher workers draws exactly what it draws
+    /// without them, and new block models reach the workers.
+    #[test]
+    fn a_mesher_pool_gives_the_same_meshes_as_meshing_inline() {
+        let run = |pool: bool| {
+            NO_THREADS.with(|f| f.set(true));
+            let mut manager = ChunkManager::new(ChunkSource::Flat, models(), 2, 3);
+            NO_THREADS.with(|f| f.set(false));
+            if pool {
+                manager.set_mesh_pool(Box::new(LocalMeshers::default()));
+            }
+            let center = ChunkPos::new(0, 0);
+            let mut meshes = std::collections::BTreeMap::new();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !(manager.settled(center) && manager.in_flight() == 0) {
+                assert!(Instant::now() < deadline, "chunks never finished loading");
+                for (pos, mesh) in manager.update(center).meshes {
+                    meshes.insert((pos.x, pos.z), mesh.to_bytes());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if pool {
+                manager.set_models(models());
+                let after = manager.mesh_generation;
+                assert!(after > 1, "set_models counts a new generation");
+            }
+            meshes
+        };
+        let (inline, pooled) = (run(false), run(true));
+        assert!(!inline.is_empty());
+        assert_eq!(inline, pooled);
     }
 
     fn models() -> Arc<BlockModels> {

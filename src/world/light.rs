@@ -29,6 +29,23 @@ pub struct ChunkLight {
 }
 
 impl ChunkLight {
+    /// The light as bytes (for a mesher worker's answer).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.cells.len() + 4);
+        out.extend_from_slice(&(self.height as u32).to_le_bytes());
+        out.extend_from_slice(&self.cells);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (height, cells) = bytes.split_first_chunk::<4>()?;
+        let height = u32::from_le_bytes(*height) as usize;
+        (cells.len() == height * BORDER * BORDER).then(|| Self {
+            cells: cells.to_vec(),
+            height,
+        })
+    }
+
     /// (sky, block) light at chunk-local x and z in -1..=16 and world `y`.
     /// Above the blocks is full sky light; below the world it's dark.
     pub fn get(&self, x: i32, y: i32, z: i32) -> (u8, u8) {

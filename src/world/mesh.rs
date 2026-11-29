@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use super::{
     Face,
     biome::{Biome, BiomeColors},
@@ -23,7 +25,7 @@ use crate::{
 };
 
 /// How one face of a block is drawn.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FaceTexture {
     /// Atlas UV rect `[u0, v0, u1, v1]`, v0 at the top.
     pub uv: [f32; 4],
@@ -47,7 +49,7 @@ impl FaceTexture {
 
 /// Faces a block hides besides those against full opaque cubes (one field,
 /// so a block's model stays small enough to mesh quickly).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cull {
     Nothing,
     /// Faces between two blocks of the same kind (glass, ice).
@@ -58,7 +60,7 @@ pub enum Cull {
 }
 
 /// Everything the mesher needs to know about one block state.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlockModel {
     pub shape: Shape,
     /// Hides any face touching it.
@@ -88,7 +90,7 @@ pub struct BlockModel {
 }
 
 /// One face of a model JSON, ready for the mesher.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelQuad {
     /// Block-relative, bottom-left first.
     pub corners: [[f32; 3]; 4],
@@ -1751,6 +1753,182 @@ pub fn mesh_chunk(models: &BlockModels, area: &ChunkArea, light: &ChunkLight) ->
     mesh
 }
 
+// Meshing on other threads (M76): what a mesher worker is sent and what it
+// answers, as bytes. A worker needs the block models once per resource pack
+// change (`BlockModels::to_bytes`), then one `ChunkArea` per job
+// (`ChunkArea::to_bytes`); the answer is the mesh and the light
+// (`encode_job_result`). Decoding what was encoded gives a mesh and light
+// equal to meshing on the spot (the tests below).
+
+/// Copies `bytes` into a vector of `T` (a slice of a byte buffer isn't
+/// aligned for `T`).
+fn pod_vec<T: bytemuck::Pod>(bytes: &[u8]) -> Option<Vec<T>> {
+    let size = std::mem::size_of::<T>();
+    if size == 0 || !bytes.len().is_multiple_of(size) {
+        return None;
+    }
+    let mut out = vec![T::zeroed(); bytes.len() / size];
+    bytemuck::cast_slice_mut::<T, u8>(&mut out).copy_from_slice(bytes);
+    Some(out)
+}
+
+/// A cursor over a byte buffer.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        Some(head)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn f32(&mut self) -> Option<f32> {
+        Some(f32::from_bits(self.u32()?))
+    }
+
+    fn block(&mut self) -> Option<&'a [u8]> {
+        let n = self.u32()? as usize;
+        self.take(n)
+    }
+}
+
+fn put_block(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+impl BlockModels {
+    /// Every state's model and the biome colors, for a mesher worker (which
+    /// supplies the registry itself).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        bincode::serde::encode_to_vec(
+            (&self.models, &self.choices, self.colors.to_flat()),
+            bincode::config::standard(),
+        )
+        .expect("models always encode")
+    }
+
+    pub fn from_bytes(registry: &'static BlockRegistry, bytes: &[u8]) -> Option<Self> {
+        type Parts = (Vec<BlockModel>, Vec<Vec<(u32, BlockModel)>>, Vec<f32>);
+        let ((models, choices, colors), _): (Parts, usize) =
+            bincode::serde::decode_from_slice(bytes, bincode::config::standard()).ok()?;
+        if models.len() != registry.state_count() {
+            return None;
+        }
+        Some(Self {
+            registry,
+            models,
+            choices,
+            colors: BiomeColors::from_flat(&colors)?,
+        })
+    }
+}
+
+impl ChunkArea {
+    /// The area as bytes: the three settings, then for each of the nine
+    /// chunks whether it is loaded and its save encoding.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.blend.to_le_bytes());
+        out.push(u8::from(self.smooth));
+        out.push(u8::from(self.fast_leaves));
+        for chunk in self.chunks.iter().flatten() {
+            match chunk {
+                Some(chunk) => {
+                    out.push(1);
+                    put_block(&mut out, &super::save::encode_chunk(chunk));
+                }
+                None => out.push(0),
+            }
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader(bytes);
+        let blend = i32::from_le_bytes(r.take(4)?.try_into().ok()?);
+        let flags = r.take(2)?;
+        let mut chunks: [[Option<Arc<Chunk>>; 3]; 3] = Default::default();
+        for slot in chunks.iter_mut().flatten() {
+            if r.take(1)?[0] == 1 {
+                *slot = Some(Arc::new(super::save::decode_chunk(r.block()?).ok()?));
+            }
+        }
+        chunks[1][1].as_ref()?;
+        Some(Self {
+            chunks,
+            blend,
+            smooth: flags[0] == 1,
+            fast_leaves: flags[1] == 1,
+        })
+    }
+}
+
+impl Mesh {
+    /// The drawn parts of the mesh as bytes (the vertex arrays as they are,
+    /// for the GPU); what `mesh_chunk` leaves in private fields is not kept.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            self.vertices.len() * std::mem::size_of::<Vertex>() + self.indices.len() * 4 + 64,
+        );
+        put_block(&mut out, bytemuck::cast_slice(&self.vertices));
+        put_block(&mut out, bytemuck::cast_slice(&self.faces));
+        put_block(&mut out, bytemuck::cast_slice(&self.indices));
+        put_block(&mut out, bytemuck::cast_slice(&self.translucent));
+        put_block(&mut out, bytemuck::cast_slice(&self.shadow_indices));
+        out.extend_from_slice(&self.y_range.0.to_bits().to_le_bytes());
+        out.extend_from_slice(&self.y_range.1.to_bits().to_le_bytes());
+        match self.glow_y {
+            Some((lo, hi)) => {
+                out.push(1);
+                out.extend_from_slice(&lo.to_bits().to_le_bytes());
+                out.extend_from_slice(&hi.to_bits().to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader(bytes);
+        let vertices = pod_vec(r.block()?)?;
+        let faces = pod_vec(r.block()?)?;
+        let indices = pod_vec(r.block()?)?;
+        let translucent = pod_vec(r.block()?)?;
+        let shadow_indices = pod_vec(r.block()?)?;
+        let y_range = (r.f32()?, r.f32()?);
+        let glow_y = (r.take(1)?[0] == 1)
+            .then(|| Some((r.f32()?, r.f32()?)))
+            .flatten();
+        Some(Self {
+            vertices,
+            faces,
+            indices,
+            translucent,
+            shadow_indices,
+            y_range,
+            glow_y,
+            ..Self::default()
+        })
+    }
+}
+
+/// A mesher worker's whole job: `area` and the models in, the mesh (empty
+/// when `draws` is false: a server only lights) and the light out.
+pub fn run_mesh_job(models: &BlockModels, area: &ChunkArea, draws: bool) -> (Mesh, ChunkLight) {
+    let light = super::light::light_chunk(models, area);
+    let mesh = if draws {
+        mesh_chunk(models, area, &light)
+    } else {
+        Mesh::default()
+    };
+    (mesh, light)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2664,5 +2842,85 @@ mod tests {
             .filter(|&y| y < 61.5)
             .fold(f32::MIN, f32::max);
         assert_eq!(lower_top, 61.0, "the lower block reaches the one above");
+    }
+
+    /// A mesher worker's answer is the mesh and light meshing on the spot
+    /// gives, for the golden seeds (tests/golden.rs) in all three
+    /// dimensions: the models, the area and the result each go through
+    /// bytes and back.
+    #[test]
+    fn a_mesh_job_through_bytes_equals_meshing_on_the_spot() {
+        use crate::world::worldgen::{end::End, nether::Nether, terrain::Terrain};
+        let registry = crate::world::block::registry();
+        // Varied rects so a wrong state's model shows up in the vertices.
+        let uv = |name: &str| {
+            let h = name
+                .bytes()
+                .fold(7_u32, |a, b| a.wrapping_mul(31) ^ u32::from(b));
+            let u = (h % 16) as f32 / 16.0;
+            let v = ((h / 16) % 16) as f32 / 16.0;
+            Some([u, v, u + 1.0 / 16.0, v + 1.0 / 16.0])
+        };
+        let models = BlockModels::new(registry, uv, [0.0; 4], BiomeColors::uniform());
+        let decoded_models =
+            BlockModels::from_bytes(registry, &models.to_bytes()).expect("models decode");
+        assert_eq!(decoded_models.models, models.models);
+        assert_eq!(decoded_models.choices, models.choices);
+        assert_eq!(decoded_models.colors, models.colors);
+        let mut checked = 0;
+        for seed in [12345_u64, 20111118, 1] {
+            let (terrain, nether, end) = (Terrain::new(seed), Nether::new(seed), End::new(seed));
+            type Generate<'a> = Box<dyn Fn(ChunkPos) -> Chunk + 'a>;
+            let sources: [(&str, Generate); 3] = [
+                ("terrain", Box::new(|p| terrain.generate(p))),
+                ("nether", Box::new(|p| nether.generate(p))),
+                ("end", Box::new(|p| end.generate(p))),
+            ];
+            for (name, generate) in &sources {
+                let center = ChunkPos::new(2, -1);
+                let chunks: Vec<_> = (-1..=1)
+                    .flat_map(|dz| (-1..=1).map(move |dx| (dx, dz)))
+                    .map(|(dx, dz)| Arc::new(generate(center.offset(dx, dz))))
+                    .collect();
+                let area = ChunkArea::new(chunks[4].clone(), |p| {
+                    let (dx, dz) = (p.x - center.x + 1, p.z - center.z + 1);
+                    Some(chunks[(dz * 3 + dx) as usize].clone())
+                });
+                let (mesh, light) = run_mesh_job(&models, &area, true);
+                let area2 = ChunkArea::from_bytes(&area.to_bytes()).expect("area decodes");
+                let (mesh2, light2) = run_mesh_job(&decoded_models, &area2, true);
+                assert_eq!(
+                    mesh.to_bytes(),
+                    mesh2.to_bytes(),
+                    "{name} seed {seed}: mesh"
+                );
+                assert_eq!(light, light2, "{name} seed {seed}: light");
+                let back = Mesh::from_bytes(&mesh2.to_bytes()).expect("mesh decodes");
+                assert_eq!(
+                    back.to_bytes(),
+                    mesh.to_bytes(),
+                    "{name} seed {seed}: mesh bytes"
+                );
+                assert_eq!(back.vertices, mesh.vertices);
+                assert_eq!(back.indices, mesh.indices);
+                assert_eq!(back.translucent, mesh.translucent);
+                assert_eq!(back.shadow_indices, mesh.shadow_indices);
+                assert_eq!(
+                    ChunkLight::from_bytes(&light.to_bytes()).as_ref(),
+                    Some(&light)
+                );
+                checked += usize::from(!mesh.vertices.is_empty());
+            }
+        }
+        assert!(checked >= 6, "most areas draw something ({checked})");
+    }
+
+    #[test]
+    fn junk_is_refused_by_every_decoder() {
+        let registry = crate::world::block::registry();
+        assert!(BlockModels::from_bytes(registry, &[1, 2, 3]).is_none());
+        assert!(ChunkArea::from_bytes(&[0; 6]).is_none());
+        assert!(Mesh::from_bytes(&[9; 5]).is_none());
+        assert!(ChunkLight::from_bytes(&[1, 0, 0, 0, 7]).is_none());
     }
 }

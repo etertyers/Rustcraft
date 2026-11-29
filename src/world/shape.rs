@@ -16,7 +16,7 @@ use super::{
 
 /// A box in block units, relative to its cell's minimum corner. Collision
 /// boxes may reach outside the cell (fences are 1.5 tall).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Cuboid {
     pub min: [f32; 3],
     pub max: [f32; 3],

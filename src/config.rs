@@ -94,6 +94,12 @@ pub const BIOME_SCALE: f64 = 1.0;
 /// Chunks drawn in each direction around the player.
 pub const RENDER_DISTANCE: i32 = 9;
 
+/// The browser build's time budget per frame for creating chunk GPU buffers
+/// (a synchronous call into the GPU process): the rest waits for the next
+/// frame, nearest first. Kenzo's starting value from the M72 design, recorded
+/// in docs/DECISIONS.md. Natively there is no budget.
+pub const WEB_UPLOAD_BUDGET_MS: f64 = 2.0;
+
 /// Default biome blend radius in columns: 2 averages grass and foliage
 /// colors over 5 × 5 columns (modern's default "Biome Blend: 5x5"); 0 is
 /// off.

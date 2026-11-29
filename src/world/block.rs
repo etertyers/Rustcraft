@@ -502,7 +502,7 @@ pub enum Tint {
 }
 
 /// The tint on one face, before the biome is known.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FaceTint {
     None,
     /// The biome's grass color.
@@ -531,7 +531,7 @@ impl Tint {
 
 /// A block's model, which also picks its outline and collision boxes (see
 /// `world::shape`).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub enum Shape {
     /// Draws nothing (air, moving piston).
     None,

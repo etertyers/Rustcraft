@@ -309,6 +309,29 @@ pub struct BiomeColors {
 }
 
 impl BiomeColors {
+    /// Grass, foliage and water colors, flattened (for a mesher worker).
+    pub fn to_flat(&self) -> Vec<f32> {
+        [&self.grass, &self.foliage, &self.water]
+            .into_iter()
+            .flat_map(|table| table.iter().flatten().copied())
+            .collect()
+    }
+
+    pub fn from_flat(flat: &[f32]) -> Option<Self> {
+        let n = Biome::COUNT * 3;
+        if flat.len() != n * 3 {
+            return None;
+        }
+        let table = |part: &[f32]| -> [[f32; 3]; Biome::COUNT] {
+            std::array::from_fn(|i| [part[i * 3], part[i * 3 + 1], part[i * 3 + 2]])
+        };
+        Some(Self {
+            grass: table(&flat[..n]),
+            foliage: table(&flat[n..2 * n]),
+            water: table(&flat[2 * n..]),
+        })
+    }
+
     /// Samples `colormap/grass.png` and `colormap/foliage.png` from the
     /// highest layers that have them.
     pub fn load(res: &crate::pack::Resources) -> Result<Self> {

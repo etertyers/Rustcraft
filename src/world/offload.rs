@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     chunk::{Chunk, ChunkPos},
+    mesh::{BlockModels, ChunkArea, run_mesh_job},
     save::{self, SaveError},
     worldgen::{end::End, flat, nether::Nether, terrain::Terrain},
 };
@@ -107,6 +108,84 @@ pub trait GenPool: Send {
     fn poll(&mut self, out: &mut Vec<(ChunkPos, Vec<u8>)>);
     /// How many requests it takes at once.
     fn capacity(&self) -> usize;
+}
+
+/// A chunk to mesh and light elsewhere (the browser's mesher workers).
+pub struct MeshSubmit {
+    pub pos: ChunkPos,
+    /// The chunk's edit revision when the job was sent (echoed back).
+    pub revision: u32,
+    /// Which `set_models` tables to use.
+    pub generation: u32,
+    /// Whether to mesh at all (a server only lights).
+    pub draws: bool,
+    /// `ChunkArea::to_bytes`.
+    pub area: Vec<u8>,
+}
+
+/// A finished mesh job: `Mesh::to_bytes` and `ChunkLight::to_bytes`.
+pub struct MeshDone {
+    pub pos: ChunkPos,
+    pub revision: u32,
+    pub mesh: Vec<u8>,
+    pub light: Vec<u8>,
+}
+
+/// Something that lights and meshes chunks elsewhere: `set_models` hands
+/// every worker the block models (`BlockModels::to_bytes`) before the jobs
+/// that use that generation, `submit` returns at once, `poll` collects what
+/// has finished.
+pub trait MeshPool: Send {
+    fn set_models(&mut self, generation: u32, models: std::sync::Arc<Vec<u8>>);
+    fn submit(&mut self, job: MeshSubmit);
+    fn poll(&mut self, out: &mut Vec<MeshDone>);
+    /// How many jobs it takes at once.
+    fn capacity(&self) -> usize;
+}
+
+/// A mesher worker's state: the block models of every generation in use
+/// (each chunk manager, one per dimension, has its own).
+#[derive(Default)]
+pub struct MeshWorker {
+    models: std::collections::HashMap<u32, BlockModels>,
+}
+
+impl MeshWorker {
+    pub fn set_models(&mut self, generation: u32, bytes: &[u8]) -> bool {
+        match BlockModels::from_bytes(super::block::registry(), bytes) {
+            Some(models) => {
+                self.models.insert(generation, models);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Forgets the models of `generation` (no manager uses them any more).
+    pub fn drop_models(&mut self, generation: u32) {
+        self.models.remove(&generation);
+    }
+
+    /// One job: the area's bytes in, (mesh bytes, light bytes) out; the
+    /// reason if the models of `generation` haven't arrived or the area is
+    /// unreadable.
+    pub fn handle(
+        &self,
+        generation: u32,
+        draws: bool,
+        area: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let models = self.models.get(&generation).ok_or_else(|| {
+            format!(
+                "the job wants models generation {generation}, the worker has {:?}",
+                self.models.keys().collect::<Vec<_>>()
+            )
+        })?;
+        let area = ChunkArea::from_bytes(area)
+            .ok_or_else(|| format!("the area ({} bytes) is unreadable", area.len()))?;
+        let (mesh, light) = run_mesh_job(models, &area, draws);
+        Ok((mesh.to_bytes(), light.to_bytes()))
+    }
 }
 
 #[cfg(test)]

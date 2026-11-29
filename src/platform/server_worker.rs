@@ -7,6 +7,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::player::mode::GameMode;
 
+/// The scripted flight of `--bench` / `?perf-test` for a world in a worker:
+/// the host player glides along -z at `speed` blocks/s at height `height`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Flight {
+    pub speed: f64,
+    pub height: f64,
+}
+
 /// What a server worker plays: sent when it starts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldSpec {
@@ -14,6 +22,10 @@ pub struct WorldSpec {
     pub seed: Option<u64>,
     pub mode: GameMode,
     pub cheats: bool,
+    /// An unsaved world of generated terrain from `seed` (the perf test's),
+    /// not a folder under the saves.
+    pub generated: bool,
+    pub flight: Option<Flight>,
 }
 
 impl WorldSpec {
