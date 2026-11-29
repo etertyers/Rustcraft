@@ -15,6 +15,7 @@ pub mod lod;
 pub mod models;
 mod outline;
 pub mod player;
+pub mod upload_queue;
 pub mod vertex;
 pub mod visuals;
 
@@ -244,6 +245,8 @@ pub struct Renderer {
     /// Bumped whenever a chunk mesh or the atlas changes, so cached
     /// cascades know to be drawn again.
     mesh_revision: u64,
+    /// Finished meshes waiting for their turn on the GPU (M76).
+    uploads: upload_queue::UploadQueue,
     frames: u64,
     /// Rain eased over 10 s, and the game time it was last eased at.
     rain: f32,
@@ -748,6 +751,7 @@ impl Renderer {
             shadows,
             shadow_pipeline: layouts.shadow.clone(),
             mesh_revision: 0,
+            uploads: upload_queue::UploadQueue::default(),
             frames: 0,
             rain: 0.0,
             rain_time: 0.0,
@@ -1175,6 +1179,24 @@ impl Renderer {
     pub fn remove_chunk(&mut self, pos: ChunkPos) {
         self.mesh_revision += 1;
         self.chunks.remove(&pos);
+        self.uploads.forget(pos);
+    }
+
+    /// Queues a finished mesh; `flush_uploads` puts it on the GPU.
+    pub fn queue_chunk(&mut self, pos: ChunkPos, mesh: Mesh) {
+        self.uploads.push(pos, mesh);
+    }
+
+    /// Uploads queued meshes nearest `center` first, within the frame's
+    /// budget in the browser (everything natively). Returns how many wait.
+    pub fn flush_uploads(&mut self, center: ChunkPos) -> usize {
+        let budget = crate::platform::WEB.then(|| {
+            std::time::Duration::from_secs_f64(crate::config::WEB_UPLOAD_BUDGET_MS / 1000.0)
+        });
+        let mut queue = std::mem::take(&mut self.uploads);
+        queue.drain(center, budget, |pos, mesh| self.upload_chunk(pos, mesh));
+        self.uploads = queue;
+        self.uploads.len()
     }
 
     /// Chunk meshes drawn in the last frame, after frustum culling.
@@ -1190,6 +1212,7 @@ impl Renderer {
     pub fn clear_world(&mut self) {
         self.mesh_revision += 1;
         self.chunks.clear();
+        self.uploads = upload_queue::UploadQueue::default();
         self.entities = None;
         self.crack = None;
         self.mobs.clear();

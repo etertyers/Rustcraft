@@ -448,3 +448,4 @@ One line per decision: date, decision, reason.
 2026-11-17: Web gate on a 60 Hz display = average >= 59.5 FPS with < 1% missed frames (same rule at 120 Hz); reason: hitting the refresh rate is the goal, Kenzo's answer to M76's open question.
 2026-11-18: M76 server worker is opt-in (`?server-worker`) until the web gate flight can drive a worker's world; reason: `--bench` flies the world through the in-process server.
 2026-11-18: The page's world list/export/import/delete use the page's own copy of `saves/`, refreshed from OPFS when the server worker closes, instead of a message protocol; reason: OPFS is shared and the worker is the only writer, so the copy can't diverge.
+2026-11-28: Web chunk GPU uploads are capped at 2 ms per frame (config::WEB_UPLOAD_BUDGET_MS), nearest first, at least one per frame; native is unbounded; reason: buffer creation is a synchronous call into the GPU process and bursts stall the page (Kenzo's M72 starting value).

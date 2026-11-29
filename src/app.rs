@@ -2808,12 +2808,13 @@ impl App {
         let (x, z) = (p.x.floor() as i32, p.z.floor() as i32);
         let changes = game.chunks.update(ChunkPos::of_block(x, z));
         game.on_chunks_loaded(&changes.loaded);
-        for (pos, mesh) in &changes.meshes {
-            renderer.upload_chunk(*pos, mesh);
+        for (pos, mesh) in changes.meshes {
+            renderer.queue_chunk(pos, mesh);
         }
         for pos in changes.unloaded {
             renderer.remove_chunk(pos);
         }
+        renderer.flush_uploads(ChunkPos::of_block(x, z));
         Self::update_lod(
             &self.options,
             &mut self.lod,
