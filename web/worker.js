@@ -1,6 +1,6 @@
 // A Rustcraft worker (M72): the same wasm as the page, in its own instance.
 // The page posts {type: "init", kind} first, then {id, bytes} requests.
-import init, { worker_generate, server_worker_run, server_worker_save, server_worker_close } from "./pkg/rustcraft.js";
+import init, { worker_generate, server_worker_run, server_worker_save, server_worker_close, mesher_models, mesher_job } from "./pkg/rustcraft.js";
 
 let ready = null;
 self.onmessage = async (event) => {
@@ -16,6 +16,20 @@ self.onmessage = async (event) => {
     server_worker_run(msg.port, msg.assetsUrl, new Uint8Array(msg.spec)).catch((e) =>
       console.error("server worker:", e),
     );
+    return;
+  }
+  if (msg.type === "models") {
+    // A mesher worker's block models (M76); the jobs that follow use them.
+    mesher_models(msg.generation, new Uint8Array(msg.bytes));
+    return;
+  }
+  if (msg.type === "mesh") {
+    const out = mesher_job(msg.generation, msg.draws, new Uint8Array(msg.bytes));
+    if (out) {
+      self.postMessage({ id: msg.id, bytes: out }, [out.buffer]);
+    } else {
+      self.postMessage({ id: msg.id });
+    }
     return;
   }
   if (msg.type === "save") return server_worker_save();
