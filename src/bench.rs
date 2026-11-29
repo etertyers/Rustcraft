@@ -514,13 +514,17 @@ pub fn stage_storm(game: &mut crate::game::Game) {
 /// `memory.grow` of hundreds of MiB is one thing that stalls a page).
 #[cfg(target_arch = "wasm32")]
 pub fn note_frame(seconds: f32) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     static LAST: AtomicUsize = AtomicUsize::new(0);
+    // Seconds of frames so far (the flight starts after `WARM_UP`).
+    static ELAPSED: AtomicU32 = AtomicU32::new(0);
     let pages = core::arch::wasm32::memory_size::<0>();
     let before = LAST.swap(pages, Ordering::Relaxed);
+    let at = f32::from_bits(ELAPSED.load(Ordering::Relaxed)) + seconds;
+    ELAPSED.store(at.to_bits(), Ordering::Relaxed);
     if seconds > 0.04 {
         log::info!(
-            "slow frame {:.1} ms; wasm memory {} MiB (was {} MiB)",
+            "slow frame {:.1} ms at {at:.1} s; wasm memory {} MiB (was {} MiB)",
             seconds * 1000.0,
             pages * 64 / 1024,
             before * 64 / 1024

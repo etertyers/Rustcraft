@@ -743,13 +743,39 @@ impl App {
                         seed: *seed,
                         mode: *mode,
                         cheats: false,
+                        generated: false,
+                        flight: None,
                     }),
                     WorldKind::New { name, mode } if requested() => Some(WorldSpec {
                         name: name.clone(),
                         seed: None,
                         mode: *mode,
                         cheats: false,
+                        generated: false,
+                        flight: None,
                     }),
+                    // The perf test's plain Overworld flight (the other
+                    // flights place things in the world: a local server).
+                    WorldKind::Generated { seed }
+                        if requested()
+                            && self.bench.as_ref().is_some_and(|b| {
+                                b.dimension == crate::world::dimension::Dimension::Overworld
+                                    && !b.underwater
+                                    && !b.storm
+                            }) =>
+                    {
+                        self.bench.as_ref().map(|b| WorldSpec {
+                            name: "bench".to_owned(),
+                            seed: Some(*seed),
+                            mode: GameMode::Creative,
+                            cheats: false,
+                            generated: true,
+                            flight: Some(crate::platform::server_worker::Flight {
+                                speed: bench::SPEED,
+                                height: b.height(),
+                            }),
+                        })
+                    }
                     _ => None,
                 };
                 if let Some(spec) = spec {
@@ -2625,6 +2651,8 @@ impl App {
                     seed: None,
                     mode: GameMode::default(),
                     cheats: false,
+                    generated: false,
+                    flight: None,
                 };
                 return self.start_remote_from_menu(spec);
             }
@@ -2639,6 +2667,8 @@ impl App {
                     seed: Some(seed),
                     mode,
                     cheats,
+                    generated: false,
+                    flight: None,
                 };
                 return self.start_remote_from_menu(spec);
             }
@@ -2771,6 +2801,11 @@ impl App {
             // This client looks where the flight does.
             game.player.camera.yaw = world.player.camera.yaw;
             game.player.camera.pitch = world.player.camera.pitch;
+        }
+        // A flight run by a server worker: this client looks where it does.
+        if self.bench.is_some() && self.server.as_ref().is_some_and(|s| s.local().is_none()) {
+            game.player.camera.yaw = 0.0;
+            game.player.camera.pitch = -0.35;
         }
         // The pause menu stops the game; the camera still follows it. A
         // scene being captured stands still.
@@ -3627,6 +3662,16 @@ impl App {
         if let Some(bench) = self.bench.as_mut() {
             let was_warming_up = bench.warming_up();
             bench::note_frame(dt);
+            let work = (ticked - now) + (uploaded - ticked) + uploaded.elapsed();
+            if work > Duration::from_millis(30) {
+                info!(
+                    "slow redraw: game {:.1} ms, chunks {:.1} ms, draw {:.1} ms (egui {:.1}, {cpu:?})",
+                    (ticked - now).as_secs_f64() * 1000.0,
+                    (uploaded - ticked).as_secs_f64() * 1000.0,
+                    uploaded.elapsed().as_secs_f64() * 1000.0,
+                    egui_time.as_secs_f64() * 1000.0,
+                );
+            }
             bench.record(FrameTimes {
                 frame: dt,
                 game: ticked - now,

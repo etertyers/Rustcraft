@@ -52,6 +52,23 @@ fn build_game(spec: &WorldSpec) -> anyhow::Result<Game> {
         [0.0; 4],
         BiomeColors::uniform(),
     ));
+    if spec.generated {
+        use crate::world::{
+            manager::{ChunkManager, ChunkSource},
+            worldgen::terrain::Terrain,
+        };
+        let seed = spec.seed.unwrap_or(0);
+        let terrain = Terrain::new(seed);
+        let (x, y, z) = terrain.spawn_point();
+        let spawn = glam::DVec3::new(x as f64 + 0.5, y as f64, z as f64 + 0.5);
+        let chunks = ChunkManager::new(
+            ChunkSource::Terrain(Box::new(terrain)),
+            models,
+            crate::config::RENDER_DISTANCE,
+            crate::game::chunk_workers(),
+        );
+        return Ok(Game::new(chunks, items, spawn, spawn, 0.0, 0.0).with_mobs(mobs));
+    }
     let saves = crate::level::saves_dir();
     let dir = WorldDir::new(saves.join(&spec.name));
     let game = if dir.exists() {
@@ -142,6 +159,7 @@ pub async fn server_worker_run(
     server.connect(Box::new(transport));
     log::info!("server worker: world {:?} running", spec.name);
     SERVER.with(|s| *s.borrow_mut() = Some(server));
+    let flight = spec.flight;
     let last = Rc::new(RefCell::new(Instant::now()));
     let tick = Closure::<dyn FnMut()>::new(move || {
         let now = Instant::now();
@@ -150,6 +168,11 @@ pub async fn server_worker_run(
         SERVER.with(|s| {
             let mut s = s.borrow_mut();
             let Some(server) = s.as_mut() else { return };
+            if let Some(flight) = flight {
+                server
+                    .game
+                    .glide(flight.speed * f64::from(dt.min(0.25)), flight.height);
+            }
             server.advance(dt.min(0.25));
             let status = js_sys::Object::new();
             let _ = js_sys::Reflect::set(&status, &"type".into(), &"status".into());
