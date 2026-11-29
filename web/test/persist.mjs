@@ -35,8 +35,15 @@ try {
   await page.mouse.down(); await new Promise((r) => setTimeout(r, 500)); await page.mouse.up();
   await page.evaluate(() => window.rustcraft.save_now());
   await page.evaluate(() => window.rustcraft.storage_idle());
-  await new Promise((r) => setTimeout(r, 1000));
-  const before = await opfsHashes();
+  // The server worker writes the world on its own; wait until OPFS is quiet
+  // (the same files and bytes twice, 2 s apart) before taking the snapshot.
+  let before = await opfsHashes();
+  for (let i = 0; i < 15; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    const next = await opfsHashes();
+    if (JSON.stringify(next) === JSON.stringify(before)) break;
+    before = next;
+  }
   const names = Object.keys(before);
   console.log("saved files:", names.length, names.slice(0, 4).join(", "));
   if (!names.some((n) => n.endsWith("level.ron"))) throw new Error("no level.ron saved");
@@ -46,9 +53,12 @@ try {
   await waitFor(ready, "the start button after reload");
   const restored = logs.filter((l) => /restored saves\//.test(l)).length;
   const after = await opfsHashes();
-  const same = names.every((n) => JSON.stringify(before[n]) === JSON.stringify(after[n]));
-  console.log("restored files:", restored, "- identical in OPFS:", same);
-  if (!same || restored !== names.length) throw new Error("the saved files changed across the reload");
+  // Leaving the page makes the server worker save once more (player data and
+  // so on), so files may be added or rewritten (level.ron holds the world's
+  // time): every saved file must still be there and be restored.
+  const kept = names.every((n) => n in after);
+  console.log("restored files:", restored, `(before: ${names.length}, after: ${Object.keys(after).length}) - all kept: ${kept}`);
+  if (!kept || restored < names.length) throw new Error("saved files were lost across the reload");
   await page.click("#go");
   await waitFor(() => logs.some((l) => l.includes("in Overworld")), "the saved world opening", 90000);
   const bad = logs.filter((l) => /^\[(error|pageerror)\]|panicked/.test(l));

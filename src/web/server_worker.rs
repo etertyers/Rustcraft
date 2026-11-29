@@ -239,10 +239,10 @@ impl Drop for Remote {
     }
 }
 
-/// Whether `?server-worker` is in the URL (until saves go through the worker,
-/// the page's own saves are what the world list shows).
+/// Whether worlds run in a server worker: always, unless `?no-server-worker`
+/// is in the URL (the server on the page, for comparing and for debugging).
 pub fn requested() -> bool {
-    super::query_string().contains("server-worker")
+    !super::query_string().contains("no-server-worker")
 }
 
 /// Starts a server worker playing `spec`; returns the client's end of the
