@@ -91,6 +91,7 @@ const PAGE_ONLY: &[&str] = &[
     "debug",
     "mute",
     "server-worker",
+    "no-meshers",
     "eager",
     "nobackground",
 ];

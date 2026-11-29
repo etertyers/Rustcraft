@@ -192,9 +192,15 @@ struct MeshShared {
     /// Jobs each worker holds.
     load: Vec<usize>,
     next_id: u32,
-    /// The generation the workers' models are at (the pool's own count, so a
-    /// new world's tables never look like an old one's).
+    /// The last generation number handed out (the pool's own count, so one
+    /// manager's tables never look like another's).
     generation: u32,
+    /// Generations the workers hold: a hash of the table's bytes and how
+    /// many handles use it (managers with the same models share one).
+    held: HashMap<u32, (u64, usize)>,
+    /// Jobs sent and answers received, for the tests.
+    submitted: u32,
+    received: u32,
 }
 
 /// The page's mesher workers (M76).
@@ -233,8 +239,15 @@ impl JsMeshers {
                     .ok()
                     .filter(|v| !v.is_undefined())
                     .map(|v| js_sys::Uint8Array::new(&v).to_vec());
+                if let Some(why) = js_sys::Reflect::get(&data, &"error".into())
+                    .ok()
+                    .and_then(|v| v.as_string())
+                {
+                    log::warn!("mesher worker {index}: job {id} failed: {why}");
+                }
                 let mut shared = state.borrow_mut();
                 shared.load[index] = shared.load[index].saturating_sub(1);
+                shared.received += 1;
                 let Some((pos, revision)) = shared.asked.remove(&id) else {
                     return;
                 };
@@ -271,13 +284,51 @@ impl JsMeshers {
         })
     }
 
-    /// Hands every worker new block models; returns their generation.
-    fn set_models(&mut self, bytes: &[u8]) -> u32 {
-        let generation = {
-            let mut shared = self.shared.borrow_mut();
-            shared.generation += 1;
-            shared.generation
+    /// A handle's new block models (replacing its `old` generation, 0 for
+    /// none); returns the generation to submit with. Identical tables are
+    /// sent once, and a generation nobody uses is dropped.
+    fn set_models(&mut self, old: u32, bytes: &[u8]) -> u32 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        let hash = hasher.finish();
+        let existing = {
+            let shared = self.shared.borrow();
+            shared
+                .held
+                .iter()
+                .find(|(g, (h, _))| *h == hash && **g != old)
+                .map(|(g, _)| *g)
         };
+        let generation = match existing {
+            Some(generation) => generation,
+            None => {
+                let mut shared = self.shared.borrow_mut();
+                shared.generation += 1;
+                shared.generation
+            }
+        };
+        {
+            let mut shared = self.shared.borrow_mut();
+            shared.held.entry(generation).or_insert((hash, 0)).1 += 1;
+            if let Some(entry) = shared.held.get_mut(&old) {
+                entry.1 -= 1;
+                if entry.1 == 0 {
+                    shared.held.remove(&old);
+                    drop(shared);
+                    for worker in &self.workers {
+                        let message = js_sys::Object::new();
+                        let _ =
+                            js_sys::Reflect::set(&message, &"type".into(), &"models-drop".into());
+                        let _ = js_sys::Reflect::set(&message, &"generation".into(), &old.into());
+                        let _ = worker.post_message(&message);
+                    }
+                }
+            }
+        }
+        if existing.is_some() {
+            return generation;
+        }
         for worker in &self.workers {
             let array = js_sys::Uint8Array::from(bytes);
             let message = js_sys::Object::new();
@@ -299,6 +350,7 @@ impl JsMeshers {
         shared.next_id = shared.next_id.wrapping_add(1);
         shared.asked.insert(id, (job.pos, job.revision));
         shared.load[worker] += 1;
+        shared.submitted += 1;
         let bytes = js_sys::Uint8Array::from(job.area.as_slice());
         let message = js_sys::Object::new();
         let _ = js_sys::Reflect::set(&message, &"type".into(), &"mesh".into());
@@ -324,7 +376,8 @@ unsafe impl Send for MeshHandle {}
 
 impl MeshPool for MeshHandle {
     fn set_models(&mut self, _generation: u32, models: std::sync::Arc<Vec<u8>>) {
-        self.generation = self.pool.borrow_mut().set_models(&models);
+        let old = self.generation;
+        self.generation = self.pool.borrow_mut().set_models(old, &models);
     }
 
     fn submit(&mut self, job: MeshSubmit) {
@@ -371,6 +424,19 @@ pub fn meshers() -> Option<Box<dyn MeshPool>> {
     })
 }
 
+/// [workers, jobs sent, answers received] of the page's mesher pool (tests,
+/// console); empty before it starts.
+#[wasm_bindgen]
+pub fn mesher_stats() -> Vec<u32> {
+    MESHERS.with(|cell| {
+        cell.borrow().as_ref().map_or_else(Vec::new, |pool| {
+            let pool = pool.borrow();
+            let shared = pool.shared.borrow();
+            vec![pool.workers.len() as u32, shared.submitted, shared.received]
+        })
+    })
+}
+
 thread_local! {
     static MESHER: RefCell<MeshWorker> = RefCell::new(MeshWorker::default());
 }
@@ -381,16 +447,24 @@ pub fn mesher_models(generation: u32, bytes: &[u8]) -> bool {
     MESHER.with(|m| m.borrow_mut().set_models(generation, bytes))
 }
 
-/// Mesher worker side: one job. The answer is the mesh's length (u32), the
-/// mesh, then the light; `None` if it can't be done.
+/// Mesher worker side: the models of a generation are no longer used.
 #[wasm_bindgen]
-pub fn mesher_job(generation: u32, draws: bool, area: &[u8]) -> Option<Vec<u8>> {
-    let (mesh, light) = MESHER.with(|m| m.borrow().handle(generation, draws, area))?;
+pub fn mesher_drop_models(generation: u32) {
+    MESHER.with(|m| m.borrow_mut().drop_models(generation));
+}
+
+/// Mesher worker side: one job. The answer is the mesh's length (u32), the
+/// mesh, then the light; the reason is thrown if it can't be done.
+#[wasm_bindgen]
+pub fn mesher_job(generation: u32, draws: bool, area: &[u8]) -> Result<Vec<u8>, JsValue> {
+    let (mesh, light) = MESHER
+        .with(|m| m.borrow().handle(generation, draws, area))
+        .map_err(|why| JsValue::from_str(&why))?;
     let mut out = Vec::with_capacity(4 + mesh.len() + light.len());
     out.extend_from_slice(&(mesh.len() as u32).to_le_bytes());
     out.extend_from_slice(&mesh);
     out.extend_from_slice(&light);
-    Some(out)
+    Ok(out)
 }
 
 thread_local! {

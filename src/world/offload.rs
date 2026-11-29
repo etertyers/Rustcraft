@@ -143,33 +143,48 @@ pub trait MeshPool: Send {
     fn capacity(&self) -> usize;
 }
 
-/// A mesher worker's state: the models it was last sent.
+/// A mesher worker's state: the block models of every generation in use
+/// (each chunk manager, one per dimension, has its own).
 #[derive(Default)]
 pub struct MeshWorker {
-    models: Option<(u32, BlockModels)>,
+    models: std::collections::HashMap<u32, BlockModels>,
 }
 
 impl MeshWorker {
     pub fn set_models(&mut self, generation: u32, bytes: &[u8]) -> bool {
         match BlockModels::from_bytes(super::block::registry(), bytes) {
             Some(models) => {
-                self.models = Some((generation, models));
+                self.models.insert(generation, models);
                 true
             }
             None => false,
         }
     }
 
-    /// One job: the area's bytes in, (mesh bytes, light bytes) out. `None`
-    /// if the models of `generation` haven't arrived or the area is unreadable.
-    pub fn handle(&self, generation: u32, draws: bool, area: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-        let (have, models) = self.models.as_ref()?;
-        if *have != generation {
-            return None;
-        }
-        let area = ChunkArea::from_bytes(area)?;
+    /// Forgets the models of `generation` (no manager uses them any more).
+    pub fn drop_models(&mut self, generation: u32) {
+        self.models.remove(&generation);
+    }
+
+    /// One job: the area's bytes in, (mesh bytes, light bytes) out; the
+    /// reason if the models of `generation` haven't arrived or the area is
+    /// unreadable.
+    pub fn handle(
+        &self,
+        generation: u32,
+        draws: bool,
+        area: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let models = self.models.get(&generation).ok_or_else(|| {
+            format!(
+                "the job wants models generation {generation}, the worker has {:?}",
+                self.models.keys().collect::<Vec<_>>()
+            )
+        })?;
+        let area = ChunkArea::from_bytes(area)
+            .ok_or_else(|| format!("the area ({} bytes) is unreadable", area.len()))?;
         let (mesh, light) = run_mesh_job(models, &area, draws);
-        Some((mesh.to_bytes(), light.to_bytes()))
+        Ok((mesh.to_bytes(), light.to_bytes()))
     }
 }
 
